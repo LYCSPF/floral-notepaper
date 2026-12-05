@@ -16,13 +16,6 @@
   font-display: swap;
 }
 
-@font-face {
-  font-family: "Source Han Serif SC";
-  src: url("./assets/fonts/SourceHanSerifSC-Bold.woff2") format("woff2");
-  font-weight: 700;
-  font-style: normal;
-  font-display: swap;
-}
 
 @theme {
   --color-paper: #f6f3ec;
@@ -53,11 +46,13 @@
 }
 
 :root {
+  color-scheme: light;
   --app-window-radius: 14px;
   --app-surface-radius: 14px;
 }
 
 :root[data-theme="dark"] {
+  color-scheme: dark;
   --color-paper: #222120;
   --color-paper-warm: #2c2a27;
   --color-paper-deep: #3c3935;
@@ -231,17 +226,18 @@ body {
 }
 
 ::-webkit-scrollbar {
-  width: 4px;
+  width: var(--app-scrollbar-width, 3px);
+  height: var(--app-scrollbar-width, 3px);
 }
 ::-webkit-scrollbar-track {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: var(--color-ink-ghost);
-  border-radius: 2px;
+  background: color-mix(in srgb, var(--color-ink-faint) calc(var(--app-scrollbar-opacity, 0.35) * 100%), transparent);
+  border-radius: 999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: var(--color-ink-faint);
+  background: color-mix(in srgb, var(--color-ink-faint) 75%, transparent);
 }
 
 .scrollbar-hidden::-webkit-scrollbar {
@@ -754,4 +750,74 @@ input::placeholder {
 }
 :root[data-theme="dark"] .markdown-alert-caution .markdown-alert-title {
   color: #e87462;
+}
+.font-editor {
+  font-family: var(--font-editor, var(--font-body));
+}
+.font-preview {
+  font-family: var(--font-preview, var(--font-body));
+}
+
+/* 三段按钮中间槽位 3D 翻牌动画 */
+.flip-btn-perspective {
+  perspective: 320px;
+}
+.flip-btn-inner {
+  position: relative;
+  display: inline-grid;
+  transform-style: preserve-3d;
+  transition: transform 0.36s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.flip-btn-inner.is-flipped {
+  transform: rotateX(180deg);
+}
+.flip-btn-face {
+  grid-area: 1 / 1;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}
+.flip-btn-back {
+  transform: rotateX(180deg);
+}
+
+/* 双文本对比 Diff：衬底文字透明只画红绿底色，上层 textarea 保持实色文字 */
+.compare-diff-backdrop-scroll {
+  overflow-y: scroll;
+  overflow-x: hidden;
+}
+.compare-diff-backdrop-scroll::-webkit-scrollbar {
+  width: var(--app-scrollbar-width, 3px);
+}
+.compare-diff-backdrop-scroll::-webkit-scrollbar-thumb,
+.compare-diff-backdrop-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.compare-diff-backdrop {
+  font-family: var(--font-editor, var(--font-body));
+  color: transparent;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+.compare-diff-textarea-layer {
+  overflow-y: scroll;
+  overflow-x: hidden;
+  overflow-wrap: break-word;
+  word-break: normal;
+  background: transparent !important;
+}
+.compare-diff-add {
+  background: rgba(34, 197, 94, 0.22);
+  color: transparent;
+  border-radius: 2px;
+}
+.compare-diff-del {
+  background: rgba(239, 68, 68, 0.22);
+  color: transparent;
+  border-radius: 2px;
+}
+:root[data-theme="dark"] .compare-diff-add {
+  background: rgba(34, 197, 94, 0.28);
+}
+:root[data-theme="dark"] .compare-diff-del {
+  background: rgba(239, 68, 68, 0.28);
 }

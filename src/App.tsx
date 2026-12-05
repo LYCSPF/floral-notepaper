@@ -12,6 +12,15 @@ import type { AppConfig, ThemeOption } from "./features/settings/types";
 import { getInitialRoute } from "./features/windows/windowRoutes";
 import { syncLanguage } from "./locales";
 import { listen } from "@tauri-apps/api/event";
+import {
+  applyAppearanceToDocument,
+  injectCustomCss,
+  listCustomFonts,
+  loadAppearanceConfig,
+  registerCustomFonts,
+} from "./features/appearance/api";
+import type { AppearanceConfig } from "./features/appearance/types";
+import { APPEARANCE_CHANGED_EVENT } from "./components/AppearanceSettingsSection";
 
 function App() {
   const route = getInitialRoute();
@@ -76,6 +85,35 @@ function App() {
     };
     document.addEventListener("keydown", preventSystemMenu, true);
     return () => document.removeEventListener("keydown", preventSystemMenu, true);
+  }, []);
+
+  useEffect(() => {
+    let currentAppearance: AppearanceConfig | null = null;
+    void (async () => {
+      const [appearance, fonts] = await Promise.all([loadAppearanceConfig(), listCustomFonts()]);
+      currentAppearance = appearance;
+      await registerCustomFonts(fonts);
+      applyAppearanceToDocument(appearance);
+      await injectCustomCss();
+    })();
+
+    const unlisten = listen<AppearanceConfig>(APPEARANCE_CHANGED_EVENT, (event) => {
+      currentAppearance = event.payload;
+      applyAppearanceToDocument(event.payload);
+    });
+
+    const observer = new MutationObserver(() => {
+      if (currentAppearance) applyAppearanceToDocument(currentAppearance);
+    });
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme"],
+    });
+
+    return () => {
+      observer.disconnect();
+      void unlisten.then((fn) => fn());
+    };
   }, []);
 
   return (

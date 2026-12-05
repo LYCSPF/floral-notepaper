@@ -1,3 +1,4 @@
+pub mod custom;
 pub mod desktop;
 pub mod json_io;
 pub mod locales;
@@ -276,6 +277,9 @@ fn config_migrate_data_dir(app: AppHandle, new_data_dir: String) -> Result<AppCo
     let scope = app.asset_protocol_scope();
     let _ = scope.allow_directory(new_path.join("images"), true);
     let _ = scope.allow_directory(new_path.join("backgrounds"), true);
+    let custom_fonts = new_path.join("custom").join("fonts");
+    let _ = fs::create_dir_all(&custom_fonts);
+    let _ = scope.allow_directory(&custom_fonts, true);
 
     let config = new_store.load_config()?;
     let _ = app.emit("config-changed", &config);
@@ -452,6 +456,9 @@ pub fn run() {
                 let scope = app.asset_protocol_scope();
                 let _ = scope.allow_directory(data.join("images"), true);
                 let _ = scope.allow_directory(data.join("backgrounds"), true);
+                let custom_fonts = data.join("custom").join("fonts");
+                let _ = fs::create_dir_all(&custom_fonts);
+                let _ = scope.allow_directory(&custom_fonts, true);
             }
             let updater_state = updater::UpdaterState::new(app.package_info().version.to_string());
             if let Err(error) = updater_state.initialize() {
@@ -512,7 +519,14 @@ pub fn run() {
             updater::commands::update_install,
             updater::commands::update_install_prepare_report,
             updater::commands::update_cancel,
-            take_startup_file
+            take_startup_file,
+            custom::custom_appearance_get,
+            custom::custom_appearance_save,
+            custom::custom_css_get,
+            custom::custom_css_path,
+            custom::custom_fonts_list,
+            custom::custom_fonts_import,
+            custom::read_external_text_safe
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

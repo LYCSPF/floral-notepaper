@@ -344,7 +344,7 @@ export function MarkdownPreview({
           : undefined
       }
     >
-      <div className="font-body markdown-selectable" style={{ fontSize: `${fontSize}px` }}>
+      <div className="font-body font-preview markdown-selectable" style={{ fontSize: `${fontSize}px` }}>
         {content.trim() ? (
           <Markdown
             remarkPlugins={remarkPlugins}

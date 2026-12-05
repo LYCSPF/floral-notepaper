@@ -8,7 +8,7 @@ import {
   Suspense,
   lazy,
 } from "react";
-import type { MouseEvent } from "react";
+import type { MouseEvent, PointerEvent as ReactPointerEvent } from "react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -31,7 +31,7 @@ import {
   normalizeViewMode,
   saveConfig,
 } from "../features/settings/api";
-import type { AppConfig, ViewMode } from "../features/settings/types";
+import type { AppConfig } from "../features/settings/types";
 import { normalizeTileColor } from "../features/settings/tileColor";
 import { getUpdateStatus, reportInstallPreparation } from "../features/update/api";
 import {
@@ -48,7 +48,16 @@ import type {
 } from "../features/update/types";
 import { BackgroundLayer } from "./BackgroundLayer";
 import { POPUP_VIEWPORT_MARGIN, useViewportPopupPosition } from "./popupPosition";
-import { SlidingButtonGroup } from "./SlidingButtonGroup";
+import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
+import { ViewModeToggle, type ExtendedViewMode, type MiddleSlotMode } from "./ViewModeToggle";
+import { CompareView, type ComparePaneData } from "./CompareView";
+import { APPEARANCE_CHANGED_EVENT } from "./AppearanceSettingsSection";
+import {
+  loadAppearanceConfig,
+  readExternalTextSafe,
+  saveAppearanceConfig,
+} from "../features/appearance/api";
+import type { AppearanceConfig } from "../features/appearance/types";
 import {
   createNote,
   createCategory,
@@ -313,6 +322,17 @@ export function pinTileButtonTitle(isPinned: boolean): string {
   return isPinned ? "取消钉屏" : "钉到屏幕";
 }
 
+function getCompactNoteLabel(
+  note: NoteMetadata,
+  untitledText: string,
+): { text: string; isUntitled: boolean } {
+  const trimmedTitle = note.title.trim();
+  if (trimmedTitle) return { text: trimmedTitle, isUntitled: false };
+  const firstSentence = note.preview.split(/[。！？!?\n]/)[0]?.trim() ?? "";
+  if (firstSentence) return { text: firstSentence, isUntitled: true };
+  return { text: untitledText, isUntitled: true };
+}
+
 interface LoadEpoch {
   // 开始一次新的异步加载，返回本次 epoch token；之后用 isCurrent 校验是否仍然有效
   bump: () => number;
@@ -351,9 +371,40 @@ export function MainWindow({
   const [externalFiles, setExternalFiles] = useState<ExternalFile[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
-  const [viewMode, setViewMode] = useState<ViewMode>(
+  const [viewMode, setViewMode] = useState<ExtendedViewMode>(
     normalizeViewMode(initialConfig?.defaultViewMode ?? "split"),
   );
+  const [middleMode, setMiddleMode] = useState<MiddleSlotMode>("split");
+  const [compactSidebar, setCompactSidebar] = useState(false);
+  const [compareSyncScroll, setCompareSyncScroll] = useState(true);
+  const [compareShowDiff, setCompareShowDiff] = useState(false);
+  const [compareAllowEdit, setCompareAllowEdit] = useState(true);
+  const [rightPane, setRightPane] = useState<ComparePaneData>({
+    sourceType: "empty",
+    id: null,
+    title: "",
+    content: "",
+  });
+  const [rightSaveState, setRightSaveState] = useState<SaveState>("idle");
+  const rightPaneDropZoneRef = useRef<HTMLDivElement>(null);
+  const rightPaneRef = useRef(rightPane);
+  rightPaneRef.current = rightPane;
+  const rightSaveStateRef = useRef(rightSaveState);
+  rightSaveStateRef.current = rightSaveState;
+  const viewModeRef = useRef(viewMode);
+  viewModeRef.current = viewMode;
+  const [pointerDrag, setPointerDrag] = useState<{
+    noteId: string;
+    title: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [dragOverRightPane, setDragOverRightPane] = useState(false);
+  const justDraggedRef = useRef(false);
+  const handleExternalTextDropRef = useRef<((path: string, inRightPane: boolean) => Promise<void>) | null>(null);
+  const saveRightPaneRef = useRef<(() => Promise<void>) | null>(null);
+  const loadRightNoteRef = useRef<((noteId: string) => Promise<void>) | null>(null);
+  const handleMoveNoteRef = useRef<((noteId: string, targetCategory: string) => Promise<void>) | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [content, setContent] = useState("");
   const [title, setTitle] = useState("");
@@ -382,6 +433,8 @@ export function MainWindow({
   const [categories, setCategories] = useState<string[]>([]);
   const [collapsedCategories, setCollapsedCategories] = useState<Set<string>>(new Set());
   const [activeCategory, setActiveCategory] = useState<string>("");
+  const activeCategoryRef = useRef(activeCategory);
+  activeCategoryRef.current = activeCategory;
   const [showCategoryInput, setShowCategoryInput] = useState(false);
   const [categoryInputValue, setCategoryInputValue] = useState("");
   const [noteMenuMode, setNoteMenuMode] = useState<"main" | "move">("main");
@@ -542,23 +595,6 @@ export function MainWindow({
         title: t("main.toolbar.blockMath", { defaultValue: "块级公式" }),
         style: "font-mono text-[11px]",
         action: "blockMath",
-      },
-    ],
-    [t],
-  );
-  const viewModeOptions = useMemo(
-    () => [
-      {
-        value: "edit" as ViewMode,
-        label: t("settings.defaultView.edit", { defaultValue: "编辑" }),
-      },
-      {
-        value: "split" as ViewMode,
-        label: t("settings.defaultView.split", { defaultValue: "分栏" }),
-      },
-      {
-        value: "preview" as ViewMode,
-        label: t("settings.defaultView.preview", { defaultValue: "预览" }),
       },
     ],
     [t],
@@ -955,7 +991,6 @@ export function MainWindow({
   }, [loadExternalFile]);
 
   useEffect(() => {
-    const TEXT_RE = /\.(md|markdown|txt)$/i;
     const IMAGE_RE = /\.(png|jpe?g|gif|webp|bmp|svg)$/i;
 
     const unlisten = getCurrentWindow().onDragDropEvent((event) => {
@@ -964,12 +999,26 @@ export function MainWindow({
       const imagePaths: string[] = [];
 
       for (const p of event.payload.paths) {
-        if (TEXT_RE.test(p)) textPaths.push(p);
-        else if (IMAGE_RE.test(p)) imagePaths.push(p);
+        if (IMAGE_RE.test(p)) imagePaths.push(p);
+        else textPaths.push(p);
       }
 
-      for (const p of textPaths) {
-        void loadExternalFile(p);
+      if (textPaths.length > 0) {
+        const dpr = window.devicePixelRatio || 1;
+        const dropX = event.payload.position.x / dpr;
+        const dropY = event.payload.position.y / dpr;
+        const rect = rightPaneDropZoneRef.current?.getBoundingClientRect();
+        const inRightPane = Boolean(
+          viewModeRef.current === "compare" &&
+            rect &&
+            dropX >= rect.left &&
+            dropX <= rect.right &&
+            dropY >= rect.top &&
+            dropY <= rect.bottom,
+        );
+        for (const p of textPaths) {
+          void handleExternalTextDropRef.current?.(p, inRightPane);
+        }
       }
 
       if (imagePaths.length > 0 && selectedIdRef.current && !isExternalRef.current) {
@@ -1230,6 +1279,9 @@ export function MainWindow({
       if ((event.ctrlKey || event.metaKey) && event.key === "s") {
         event.preventDefault();
         void saveCurrentNote(true);
+        if (viewModeRef.current === "compare") {
+          void saveRightPaneRef.current?.();
+        }
       }
     }
 
@@ -1400,6 +1452,14 @@ export function MainWindow({
 
   const handleSelectNote = async (id: string) => {
     if (id === selectedId) return;
+    if (
+      viewModeRef.current === "compare" &&
+      rightPaneRef.current.sourceType === "note" &&
+      rightPaneRef.current.id === id
+    ) {
+      showToast("该笔记已在右栏打开，如需切换请点击左右互换", "warning");
+      return;
+    }
     setDeleteConfirm(false);
     // 排队保存：等待可能在途的自动保存，并把尚未落盘的修改一并存掉
     await saveCurrentNote();
@@ -1597,6 +1657,327 @@ export function MainWindow({
       return next;
     });
   };
+
+  useEffect(() => {
+    void loadAppearanceConfig().then((ap) => {
+      setCompactSidebar(ap.compactSidebar);
+      setCompareSyncScroll(ap.compareDefaults.syncScroll);
+      setCompareShowDiff(ap.compareDefaults.showDiff);
+      setCompareAllowEdit(ap.compareDefaults.allowEdit);
+    });
+    const unlisten = listen<AppearanceConfig>(APPEARANCE_CHANGED_EVENT, (event) => {
+      setCompactSidebar(event.payload.compactSidebar);
+    });
+    return () => {
+      void unlisten.then((fn) => fn());
+    };
+  }, []);
+
+  const handleToggleCompactSidebar = useCallback(() => {
+    setCompactSidebar((prev) => {
+      const nextVal = !prev;
+      void loadAppearanceConfig().then((ap) => {
+        const nextAp: AppearanceConfig = { ...ap, compactSidebar: nextVal };
+        void saveAppearanceConfig(nextAp);
+        void emit(APPEARANCE_CHANGED_EVENT, nextAp);
+      });
+      return nextVal;
+    });
+  }, []);
+
+  const saveRightPane = useCallback(async () => {
+    const pane = rightPaneRef.current;
+    if (rightSaveStateRef.current !== "dirty") return;
+    if (pane.sourceType === "note" && pane.id) {
+      setRightSaveState("saving");
+      try {
+        const cat = notesRef.current.find((n) => n.id === pane.id)?.category ?? "";
+        const updated = await updateNote(pane.id, {
+          title: pane.title,
+          content: pane.content,
+          category: cat,
+        });
+        replaceNoteMetadata(updated);
+        setRightPane((prev) =>
+          prev.id === updated.id ? { ...prev, updatedAt: updated.updatedAt } : prev,
+        );
+        setRightSaveState("saved");
+      } catch (error) {
+        setRightSaveState("error");
+        showToast(getErrorMessage(error));
+      }
+    } else if (pane.sourceType === "external" && pane.filePath) {
+      setRightSaveState("saving");
+      try {
+        await saveExternalFile(pane.filePath, pane.content);
+        setRightSaveState("saved");
+      } catch (error) {
+        setRightSaveState("error");
+        showToast(getErrorMessage(error));
+      }
+    }
+  }, [replaceNoteMetadata]);
+  saveRightPaneRef.current = saveRightPane;
+
+  useEffect(() => {
+    if (rightSaveState !== "dirty") return undefined;
+    if (rightPane.sourceType === "note" && !settingsConfig?.noteAutoSave) return undefined;
+    if (rightPane.sourceType === "external" && !settingsConfig?.externalFileAutoSave)
+      return undefined;
+    if (rightPane.sourceType !== "note" && rightPane.sourceType !== "external")
+      return undefined;
+    const timer = window.setTimeout(() => {
+      void saveRightPane();
+    }, 900);
+    return () => window.clearTimeout(timer);
+  }, [
+    rightPane.content,
+    rightPane.title,
+    rightPane.sourceType,
+    rightSaveState,
+    saveRightPane,
+    settingsConfig?.noteAutoSave,
+    settingsConfig?.externalFileAutoSave,
+  ]);
+
+  const loadRightNote = useCallback(
+    async (noteId: string) => {
+      if (noteId === selectedIdRef.current) {
+        showToast("该笔记已在左栏打开", "warning");
+        return;
+      }
+      await saveRightPane();
+      try {
+        const note = await getNote(noteId);
+        setRightPane({
+          sourceType: "note",
+          id: note.id,
+          title: note.title,
+          content: note.content,
+          updatedAt: note.updatedAt,
+        });
+        setRightSaveState("saved");
+      } catch (error) {
+        showToast(getErrorMessage(error));
+      }
+    },
+    [saveRightPane],
+  );
+  loadRightNoteRef.current = loadRightNote;
+  handleMoveNoteRef.current = handleMoveNote;
+
+  const loadRightExternalPath = useCallback(
+    async (filePath: string) => {
+      await saveRightPane();
+      try {
+        const text = await readExternalTextSafe(filePath);
+        const fileName = filePath.split(/[\\/]/).pop() ?? filePath;
+        const displayTitle = fileName.replace(/\.[^.]+$/, "") || fileName;
+        setRightPane({
+          sourceType: "external",
+          id: filePath,
+          title: displayTitle,
+          content: text,
+          filePath,
+        });
+        setRightSaveState("saved");
+      } catch (error) {
+        showToast(getErrorMessage(error));
+      }
+    },
+    [saveRightPane],
+  );
+
+  const handleOpenRightExternalFile = useCallback(async () => {
+    try {
+      const picked = await openFileDialog({ multiple: false, directory: false });
+      if (typeof picked === "string") {
+        await loadRightExternalPath(picked);
+      }
+    } catch (error) {
+      showToast(getErrorMessage(error));
+    }
+  }, [loadRightExternalPath]);
+
+  const handleSaveRightScratchAsNote = useCallback(async () => {
+    const pane = rightPaneRef.current;
+    if (pane.sourceType !== "scratch") return;
+    try {
+      const note = await createNote({
+        title: pane.title,
+        content: pane.content,
+        category: activeCategoryRef.current,
+      });
+      replaceNoteMetadata(note);
+      setRightPane({
+        sourceType: "note",
+        id: note.id,
+        title: note.title,
+        content: note.content,
+        updatedAt: note.updatedAt,
+      });
+      setRightSaveState("saved");
+      showToast("已保存为花笺笔记", "info");
+    } catch (error) {
+      showToast(getErrorMessage(error));
+    }
+  }, [replaceNoteMetadata]);
+
+  const handleSwapComparePanes = useCallback(async () => {
+    const pane = rightPaneRef.current;
+    if (pane.sourceType === "empty") return;
+    if (pane.sourceType === "scratch") {
+      showToast("请先将右栏临时草稿存为笔记后再互换", "warning");
+      return;
+    }
+    await saveCurrentNote();
+    await saveRightPane();
+    const oldLeft: ComparePaneData = isExternalRef.current
+      ? {
+          sourceType: "external",
+          id: selectedIdRef.current,
+          title: titleValueRef.current,
+          content: contentValueRef.current,
+          filePath: selectedExternalFile?.filePath,
+        }
+      : selectedIdRef.current
+        ? {
+            sourceType: "note",
+            id: selectedIdRef.current,
+            title: titleValueRef.current,
+            content: contentValueRef.current,
+            updatedAt: selectedNoteRef.current?.updatedAt,
+          }
+        : { sourceType: "empty", id: null, title: "", content: "" };
+
+    if (pane.sourceType === "note" && pane.id) {
+      await loadNote(pane.id);
+      setRightPane(oldLeft);
+      setRightSaveState(oldLeft.sourceType === "empty" ? "idle" : "saved");
+    } else if (pane.sourceType === "external" && pane.filePath) {
+      await loadExternalFile(pane.filePath);
+      setRightPane(oldLeft);
+      setRightSaveState(oldLeft.sourceType === "empty" ? "idle" : "saved");
+    }
+  }, [loadExternalFile, loadNote, saveCurrentNote, saveRightPane, selectedExternalFile?.filePath]);
+
+  handleExternalTextDropRef.current = async (filePath: string, inRightPane: boolean) => {
+    if (inRightPane) {
+      await loadRightExternalPath(filePath);
+      return;
+    }
+    try {
+      const text = await readExternalTextSafe(filePath);
+      const fileName = filePath.split(/[\\/]/).pop() ?? filePath;
+      const displayTitle = fileName.replace(/\.[^.]+$/, "") || fileName;
+      const currentId = selectedIdRef.current;
+      const isBlankCurrentNote =
+        Boolean(currentId) &&
+        !isExternalRef.current &&
+        titleValueRef.current.trim() === "" &&
+        contentValueRef.current.trim() === "";
+
+      if (isBlankCurrentNote && currentId) {
+        const category = notesRef.current.find((n) => n.id === currentId)?.category ?? "";
+        const updated = await updateNote(currentId, {
+          title: displayTitle,
+          content: text,
+          category,
+        });
+        replaceNoteMetadata(updated);
+        applyNote(updated);
+        showToast(`已写入当前空白笔记「${displayTitle}」`, "info");
+      } else {
+        await saveCurrentNote();
+        const created = await createNote({
+          title: displayTitle,
+          content: text,
+          category: activeCategoryRef.current,
+        });
+        replaceNoteMetadata(created);
+        applyNote(created);
+        showToast(`已新建笔记「${displayTitle}」`, "info");
+      }
+    } catch (error) {
+      showToast(getErrorMessage(error));
+    }
+  };
+
+  const startNotePointerDrag = useCallback(
+    (event: ReactPointerEvent<HTMLElement>, note: NoteMetadata) => {
+      if (event.button !== 0) return;
+      const startX = event.clientX;
+      const startY = event.clientY;
+      const noteTitle = getDisplayTitle(note, t);
+      let dragging = false;
+
+      const onMove = (ev: PointerEvent) => {
+        if (!dragging && Math.hypot(ev.clientX - startX, ev.clientY - startY) < 6) return;
+        dragging = true;
+        setPointerDrag({ noteId: note.id, title: noteTitle, x: ev.clientX, y: ev.clientY });
+
+        const rightRect = rightPaneDropZoneRef.current?.getBoundingClientRect();
+        const overRight = Boolean(
+          viewModeRef.current === "compare" &&
+            rightRect &&
+            ev.clientX >= rightRect.left &&
+            ev.clientX <= rightRect.right &&
+            ev.clientY >= rightRect.top &&
+            ev.clientY <= rightRect.bottom,
+        );
+        setDragOverRightPane(overRight);
+        if (overRight) {
+          setDragOverCategory(null);
+          return;
+        }
+        const els = document.elementsFromPoint(ev.clientX, ev.clientY);
+        const dropEl = els.find((el) => el.hasAttribute("data-drop-category"));
+        setDragOverCategory(dropEl ? dropEl.getAttribute("data-drop-category") : null);
+      };
+
+      const onUp = (ev: PointerEvent) => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onUp);
+        if (!dragging) return;
+
+        justDraggedRef.current = true;
+        requestAnimationFrame(() => {
+          justDraggedRef.current = false;
+        });
+        setPointerDrag(null);
+        setDragOverRightPane(false);
+        setDragOverCategory(null);
+
+        const rightRect = rightPaneDropZoneRef.current?.getBoundingClientRect();
+        const overRight = Boolean(
+          viewModeRef.current === "compare" &&
+            rightRect &&
+            ev.clientX >= rightRect.left &&
+            ev.clientX <= rightRect.right &&
+            ev.clientY >= rightRect.top &&
+            ev.clientY <= rightRect.bottom,
+        );
+        if (overRight) {
+          void loadRightNoteRef.current?.(note.id);
+          return;
+        }
+        const els = document.elementsFromPoint(ev.clientX, ev.clientY);
+        const dropEl = els.find((el) => el.hasAttribute("data-drop-category"));
+        if (dropEl) {
+          const targetCat = dropEl.getAttribute("data-drop-category") ?? "";
+          if (targetCat !== (note.category || "")) {
+            void handleMoveNoteRef.current?.(note.id, targetCat);
+          }
+        }
+      };
+
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onUp);
+    },
+    [t],
+  );
 
   const markDirty = () => {
     if (!selectedId) return;
@@ -2261,30 +2642,63 @@ export function MainWindow({
                       })}`
                     : ""}
                 </span>
-                <button
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => {
-                    if (showCategoryInput && categoryInputValue.trim()) {
-                      void handleCreateCategory();
-                      return;
-                    }
-                    setShowCategoryInput(true);
-                  }}
-                  className="text-[10px] text-ink-ghost hover:text-bamboo transition-colors cursor-pointer"
-                  title={t("main.category.new", { defaultValue: "新建分类" })}
-                >
-                  <svg
-                    width="12"
-                    height="12"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2.5"
-                    strokeLinecap="round"
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleToggleCompactSidebar}
+                    className={`text-[10px] transition-colors cursor-pointer ${
+                      compactSidebar ? "text-bamboo" : "text-ink-ghost hover:text-bamboo"
+                    }`}
+                    title={compactSidebar ? "切换为详细展示" : "切换为精简展示"}
                   >
-                    <path d="M12 5v14M5 12h14" />
-                  </svg>
-                </button>
+                    <svg
+                      width="12"
+                      height="12"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2.2"
+                      strokeLinecap="round"
+                    >
+                      {compactSidebar ? (
+                        <>
+                          <line x1="4" y1="6" x2="20" y2="6" />
+                          <line x1="4" y1="12" x2="20" y2="12" />
+                          <line x1="4" y1="18" x2="20" y2="18" />
+                        </>
+                      ) : (
+                        <>
+                          <rect x="4" y="4" width="16" height="6" rx="1.5" />
+                          <rect x="4" y="14" width="16" height="6" rx="1.5" />
+                        </>
+                      )}
+                    </svg>
+                  </button>
+                  <button
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      if (showCategoryInput && categoryInputValue.trim()) {
+                        void handleCreateCategory();
+                        return;
+                      }
+                      setShowCategoryInput(true);
+                    }}
+                    className="text-[10px] text-ink-ghost hover:text-bamboo transition-colors cursor-pointer"
+                    title={t("main.category.new", { defaultValue: "新建分类" })}
+                  >
+                    <svg
+                      width="12"
+                      height="12"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2.5"
+                      strokeLinecap="round"
+                    >
+                      <path d="M12 5v14M5 12h14" />
+                    </svg>
+                  </button>
+                </div>
               </div>
 
               {showCategoryInput && (
@@ -2308,7 +2722,7 @@ export function MainWindow({
                 </div>
               )}
 
-              <div className="flex-1 overflow-y-auto px-2 pb-2">
+              <div className="flex-1 overflow-y-auto px-2 pb-2" data-drop-category="">
                 <div className="space-y-0.5">
                   {externalFiles.length > 0 && (
                     <>
@@ -2400,42 +2814,32 @@ export function MainWindow({
                       return (
                         <div
                           key="__uncategorized__"
+                          data-drop-category=""
                           className={`rounded-lg transition-all duration-200 ${
                             dragOverCategory === "" ? "bg-bamboo/10 ring-1 ring-bamboo/20" : ""
                           }`}
-                          onDragOver={(e) => {
-                            e.preventDefault();
-                            e.dataTransfer.dropEffect = "move";
-                            setDragOverCategory("");
-                          }}
-                          onDragLeave={(e) => {
-                            if (!e.currentTarget.contains(e.relatedTarget as Node)) {
-                              setDragOverCategory(null);
-                            }
-                          }}
-                          onDrop={(e) => {
-                            e.preventDefault();
-                            setDragOverCategory(null);
-                            const noteId = e.dataTransfer.getData("text/plain");
-                            if (noteId) void handleMoveNote(noteId, "");
-                          }}
                         >
                           {group.notes.map((note) => {
                             const isSelected = note.id === selectedId;
                             const isHovered = note.id === hoveredId;
+                            const compactInfo = getCompactNoteLabel(
+                              note,
+                              t("common.untitledNote", { defaultValue: "无标题笔记" }),
+                            );
                             return (
                               <div
                                 key={note.id}
-                                draggable
-                                onDragStart={(e) => {
-                                  e.dataTransfer.setData("text/plain", note.id);
-                                  e.dataTransfer.effectAllowed = "move";
+                                onPointerDown={(e) => startNotePointerDrag(e, note)}
+                                onClick={() => {
+                                  if (justDraggedRef.current) return;
+                                  void handleSelectNote(note.id);
                                 }}
-                                onClick={() => void handleSelectNote(note.id)}
                                 onContextMenu={(event) => handleOpenNoteMenu(event, note.id)}
                                 onMouseEnter={() => setHoveredId(note.id)}
                                 onMouseLeave={() => setHoveredId(null)}
-                                className={`w-full text-left rounded-xl px-3 py-2.5 transition-all duration-[600ms] cursor-pointer group relative ${
+                                className={`w-full text-left rounded-xl px-3 ${
+                                  compactSidebar ? "py-1.5" : "py-2.5"
+                                } transition-all duration-[600ms] cursor-pointer group relative select-none ${
                                   isSelected
                                     ? "bg-bamboo-mist/70"
                                     : isHovered
@@ -2445,37 +2849,47 @@ export function MainWindow({
                               >
                                 <div
                                   className={`absolute left-0 top-1/2 -translate-y-1/2 w-[3px] rounded-r-full bg-bamboo/60 transition-all duration-[600ms] ${
-                                    isSelected ? "h-5 opacity-100" : "h-0 opacity-0"
+                                    isSelected ? (compactSidebar ? "h-3.5 opacity-100" : "h-5 opacity-100") : "h-0 opacity-0"
                                   }`}
                                 />
-                                <div className="flex items-baseline justify-between mb-0.5">
+                                <div className={`flex items-baseline justify-between ${compactSidebar ? "" : "mb-0.5"}`}>
                                   <span
-                                    className={`text-[13px] font-display font-medium truncate pr-2 transition-colors ${
-                                      isSelected ? "text-bamboo" : "text-ink-soft"
+                                    className={`text-[13px] font-display truncate pr-2 transition-colors ${
+                                      compactSidebar && compactInfo.isUntitled
+                                        ? isSelected
+                                          ? "font-light italic text-bamboo/85"
+                                          : "font-light italic text-ink-faint"
+                                        : isSelected
+                                          ? "font-medium text-bamboo"
+                                          : "font-medium text-ink-soft"
                                     }`}
                                   >
-                                    {getDisplayTitle(note, t)}
+                                    {compactSidebar ? compactInfo.text : getDisplayTitle(note, t)}
                                   </span>
                                   <span className="text-[10px] text-ink-ghost font-mono tabular-nums shrink-0">
                                     {formatShortDate(note.updatedAt)}
                                   </span>
                                 </div>
-                                <p className="text-[11px] text-ink-ghost leading-relaxed line-clamp-2 group-hover:text-ink-faint transition-colors">
-                                  {note.preview ||
-                                    t("common.blankNote", { defaultValue: "空白笔记" })}
-                                </p>
-                                <div className="flex items-center gap-2 mt-1">
-                                  <span className="text-[10px] text-ink-ghost/60 font-mono tabular-nums">
-                                    {formatTime(note.updatedAt)}
-                                  </span>
-                                  <span className="text-[10px] text-ink-ghost/40">·</span>
-                                  <span className="text-[10px] text-ink-ghost/60 font-mono tabular-nums">
-                                    {t("common.wordCount", {
-                                      count: note.wordCount,
-                                      defaultValue: "{{count}} 字",
-                                    })}
-                                  </span>
-                                </div>
+                                {!compactSidebar && (
+                                  <>
+                                    <p className="text-[11px] text-ink-ghost leading-relaxed line-clamp-2 group-hover:text-ink-faint transition-colors">
+                                      {note.preview ||
+                                        t("common.blankNote", { defaultValue: "空白笔记" })}
+                                    </p>
+                                    <div className="flex items-center gap-2 mt-1">
+                                      <span className="text-[10px] text-ink-ghost/60 font-mono tabular-nums">
+                                        {formatTime(note.updatedAt)}
+                                      </span>
+                                      <span className="text-[10px] text-ink-ghost/40">·</span>
+                                      <span className="text-[10px] text-ink-ghost/60 font-mono tabular-nums">
+                                        {t("common.wordCount", {
+                                          count: note.wordCount,
+                                          defaultValue: "{{count}} 字",
+                                        })}
+                                      </span>
+                                    </div>
+                                  </>
+                                )}
                               </div>
                             );
                           })}
@@ -2488,6 +2902,7 @@ export function MainWindow({
                     return (
                       <div key={group.category} className="px-2 mb-0.5">
                         <div
+                          data-drop-category={group.category}
                           className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg group/cat cursor-pointer select-none transition-all duration-200 ${
                             dragOverCategory === group.category
                               ? "bg-bamboo/15 border border-bamboo/40 ring-1 ring-bamboo/20"
@@ -2573,23 +2988,8 @@ export function MainWindow({
 
                         <div className={`category-body ${isCollapsed ? "" : "expanded"}`}>
                           <div
+                            data-drop-category={group.category}
                             className="category-body-inner bg-bamboo/[0.03] border border-t-0 border-bamboo/10 rounded-b-lg pb-1 pt-1"
-                            onDragOver={(e) => {
-                              e.preventDefault();
-                              e.dataTransfer.dropEffect = "move";
-                              setDragOverCategory(group.category);
-                            }}
-                            onDragLeave={(e) => {
-                              if (!e.currentTarget.contains(e.relatedTarget as Node)) {
-                                setDragOverCategory(null);
-                              }
-                            }}
-                            onDrop={(e) => {
-                              e.preventDefault();
-                              setDragOverCategory(null);
-                              const noteId = e.dataTransfer.getData("text/plain");
-                              if (noteId) void handleMoveNote(noteId, group.category);
-                            }}
                           >
                             {group.notes.length === 0 ? (
                               <div className="px-3 py-3 text-center text-[11px] text-ink-ghost/50">
@@ -2599,20 +2999,25 @@ export function MainWindow({
                               group.notes.map((note) => {
                                 const isSelected = note.id === selectedId;
                                 const isHovered = note.id === hoveredId;
+                                const compactInfo = getCompactNoteLabel(
+                                  note,
+                                  t("common.untitledNote", { defaultValue: "无标题笔记" }),
+                                );
 
                                 return (
                                   <div
                                     key={note.id}
-                                    draggable
-                                    onDragStart={(e) => {
-                                      e.dataTransfer.setData("text/plain", note.id);
-                                      e.dataTransfer.effectAllowed = "move";
+                                    onPointerDown={(e) => startNotePointerDrag(e, note)}
+                                    onClick={() => {
+                                      if (justDraggedRef.current) return;
+                                      void handleSelectNote(note.id);
                                     }}
-                                    onClick={() => void handleSelectNote(note.id)}
                                     onContextMenu={(event) => handleOpenNoteMenu(event, note.id)}
                                     onMouseEnter={() => setHoveredId(note.id)}
                                     onMouseLeave={() => setHoveredId(null)}
-                                    className={`w-full text-left rounded-lg mx-1 px-2.5 py-2 transition-all duration-[600ms] cursor-pointer group relative ${
+                                    className={`w-full text-left rounded-lg mx-1 px-2.5 ${
+                                      compactSidebar ? "py-1.5" : "py-2"
+                                    } transition-all duration-[600ms] cursor-pointer group relative select-none ${
                                       isSelected
                                         ? "bg-bamboo-mist/70"
                                         : isHovered
@@ -2623,40 +3028,50 @@ export function MainWindow({
                                   >
                                     <div
                                       className={`absolute left-0 top-1/2 -translate-y-1/2 w-[3px] rounded-r-full bg-bamboo/60 transition-all duration-[600ms] ${
-                                        isSelected ? "h-5 opacity-100" : "h-0 opacity-0"
+                                        isSelected ? (compactSidebar ? "h-3.5 opacity-100" : "h-5 opacity-100") : "h-0 opacity-0"
                                       }`}
                                     />
 
-                                    <div className="flex items-baseline justify-between mb-0.5">
+                                    <div className={`flex items-baseline justify-between ${compactSidebar ? "" : "mb-0.5"}`}>
                                       <span
-                                        className={`text-[13px] font-display font-medium truncate pr-2 transition-colors ${
-                                          isSelected ? "text-bamboo" : "text-ink-soft"
+                                        className={`text-[13px] font-display truncate pr-2 transition-colors ${
+                                          compactSidebar && compactInfo.isUntitled
+                                            ? isSelected
+                                              ? "font-light italic text-bamboo/85"
+                                              : "font-light italic text-ink-faint"
+                                            : isSelected
+                                              ? "font-medium text-bamboo"
+                                              : "font-medium text-ink-soft"
                                         }`}
                                       >
-                                        {getDisplayTitle(note, t)}
+                                        {compactSidebar ? compactInfo.text : getDisplayTitle(note, t)}
                                       </span>
                                       <span className="text-[10px] text-ink-ghost font-mono tabular-nums shrink-0">
                                         {formatShortDate(note.updatedAt)}
                                       </span>
                                     </div>
 
-                                    <p className="text-[11px] text-ink-ghost leading-relaxed line-clamp-2 group-hover:text-ink-faint transition-colors">
-                                      {note.preview ||
-                                        t("common.blankNote", { defaultValue: "空白笔记" })}
-                                    </p>
+                                    {!compactSidebar && (
+                                      <>
+                                        <p className="text-[11px] text-ink-ghost leading-relaxed line-clamp-2 group-hover:text-ink-faint transition-colors">
+                                          {note.preview ||
+                                            t("common.blankNote", { defaultValue: "空白笔记" })}
+                                        </p>
 
-                                    <div className="flex items-center gap-2 mt-1">
-                                      <span className="text-[10px] text-ink-ghost/60 font-mono tabular-nums">
-                                        {formatTime(note.updatedAt)}
-                                      </span>
-                                      <span className="text-[10px] text-ink-ghost/40">·</span>
-                                      <span className="text-[10px] text-ink-ghost/60 font-mono tabular-nums">
-                                        {t("common.wordCount", {
-                                          count: note.wordCount,
-                                          defaultValue: "{{count}} 字",
-                                        })}
-                                      </span>
-                                    </div>
+                                        <div className="flex items-center gap-2 mt-1">
+                                          <span className="text-[10px] text-ink-ghost/60 font-mono tabular-nums">
+                                            {formatTime(note.updatedAt)}
+                                          </span>
+                                          <span className="text-[10px] text-ink-ghost/40">·</span>
+                                          <span className="text-[10px] text-ink-ghost/60 font-mono tabular-nums">
+                                            {t("common.wordCount", {
+                                              count: note.wordCount,
+                                              defaultValue: "{{count}} 字",
+                                            })}
+                                          </span>
+                                        </div>
+                                      </>
+                                    )}
                                   </div>
                                 );
                               })
@@ -2867,14 +3282,109 @@ export function MainWindow({
                 )}
               </div>
 
-              <SlidingButtonGroup
-                options={viewModeOptions}
-                value={viewMode}
-                onChange={setViewMode}
-                buttonClassName="px-3 py-1"
+              <ViewModeToggle
+                viewMode={viewMode}
+                middleMode={middleMode}
+                onChangeViewMode={(next) => setViewMode(next)}
+                onToggleMiddleMode={() => {
+                  const next: MiddleSlotMode = middleMode === "split" ? "compare" : "split";
+                  setMiddleMode(next);
+                  setViewMode(next);
+                }}
+                labels={{
+                  edit: t("settings.defaultView.edit", { defaultValue: "编辑" }),
+                  split: t("settings.defaultView.split", { defaultValue: "分栏" }),
+                  compare: "对比",
+                  preview: t("settings.defaultView.preview", { defaultValue: "预览" }),
+                }}
               />
             </div>
 
+            {viewMode === "compare" ? (
+              <CompareView
+                leftPane={{
+                  sourceType: isExternal ? "external" : selectedId ? "note" : "empty",
+                  id: selectedId,
+                  title,
+                  content,
+                  updatedAt: selectedNote?.updatedAt,
+                  filePath: selectedExternalFile?.filePath,
+                  saveStateLabel: saveStateLabel[saveState],
+                }}
+                rightPane={{
+                  ...rightPane,
+                  saveStateLabel:
+                    rightPane.sourceType === "note" || rightPane.sourceType === "external"
+                      ? saveStateLabel[rightSaveState]
+                      : undefined,
+                }}
+                notes={notes}
+                fontSize={settingsConfig?.fontSize ?? 14}
+                splitRatio={splitRatio}
+                isResizingSplit={isResizingSplit}
+                onStartResizeSplit={() => setIsResizingSplit(true)}
+                splitContainerRef={splitContainerRef}
+                rightPaneDropZoneRef={rightPaneDropZoneRef}
+                isDraggingNoteOverRight={dragOverRightPane}
+                toolbarButtons={toolbarButtons}
+                onApplyFormat={(ta, action, side) => {
+                  if (side === "left") {
+                    applyFormat(ta, action as FormatAction, t, setContent, markDirty);
+                  } else {
+                    applyFormat(
+                      ta,
+                      action as FormatAction,
+                      t,
+                      (v) => setRightPane((prev) => ({ ...prev, content: v })),
+                      () => setRightSaveState("dirty"),
+                    );
+                  }
+                }}
+                onLeftTitleChange={(v) => {
+                  setTitle(v);
+                  markDirty();
+                }}
+                onLeftContentChange={(v) => {
+                  setContent(v);
+                  markDirty();
+                }}
+                onRightTitleChange={(v) => {
+                  setRightPane((prev) => ({ ...prev, title: v }));
+                  if (rightPane.sourceType === "note") setRightSaveState("dirty");
+                }}
+                onRightContentChange={(v) => {
+                  setRightPane((prev) => ({ ...prev, content: v }));
+                  if (rightPane.sourceType === "note" || rightPane.sourceType === "external") {
+                    setRightSaveState("dirty");
+                  }
+                }}
+                onSelectRightNote={(noteId) => void loadRightNote(noteId)}
+                onOpenRightExternalFile={() => void handleOpenRightExternalFile()}
+                onCreateRightScratch={() => {
+                  setRightPane({
+                    sourceType: "scratch",
+                    id: null,
+                    title: "临时对比草稿",
+                    content: "",
+                  });
+                  setRightSaveState("idle");
+                }}
+                onSaveRightScratchAsNote={() => void handleSaveRightScratchAsNote()}
+                onClearRightPane={() => {
+                  void saveRightPane();
+                  setRightPane({ sourceType: "empty", id: null, title: "", content: "" });
+                  setRightSaveState("idle");
+                }}
+                onSwapPanes={() => void handleSwapComparePanes()}
+                syncScroll={compareSyncScroll}
+                showDiff={compareShowDiff}
+                allowEdit={compareAllowEdit}
+                onToggleSyncScroll={() => setCompareSyncScroll((v) => !v)}
+                onToggleShowDiff={() => setCompareShowDiff((v) => !v)}
+                onToggleAllowEdit={() => setCompareAllowEdit((v) => !v)}
+              />
+            ) : (
+              <>
             <div
               key={noteTransitionKey}
               className="animate-note-enter px-6 pt-4 pb-2 shrink-0 border-b border-paper-deep/15"
@@ -2980,7 +3490,7 @@ export function MainWindow({
                           onDrop={imageDropHandler}
                           onDragOver={imageDragOverHandler}
                           onScroll={handleEditorScroll}
-                          className="w-full h-full leading-[1.9] text-ink-soft font-body placeholder:text-ink-ghost/40"
+                          className="w-full h-full leading-[1.9] text-ink-soft font-editor placeholder:text-ink-ghost/40"
                           style={{
                             fontSize: `${settingsConfig?.fontSize ?? 14}px`,
                             tabSize: `var(--tab-indent-size, 2)`,
@@ -2997,21 +3507,16 @@ export function MainWindow({
 
                   {viewMode === "split" && (
                     <div
-                      className={`w-1.5 shrink-0 cursor-col-resize group relative flex items-center justify-center ${isResizingSplit ? "bg-bamboo/30" : "hover:bg-bamboo/20"} transition-colors`}
+                      className={`w-1.5 shrink-0 cursor-col-resize group relative flex items-center justify-center transition-colors ${isResizingSplit ? "bg-bamboo/20" : "hover:bg-bamboo/10"}`}
                       onMouseDown={(e) => {
                         e.preventDefault();
                         setIsResizingSplit(true);
                       }}
                     >
                       <div
-                        className={`absolute inset-y-0 -left-1.5 -right-1.5 ${isResizingSplit ? "" : "group-hover:bg-bamboo/5"}`}
+                        className="w-px h-full bg-paper-deep/60 group-hover:bg-bamboo/45 transition-colors"
+                        style={{ opacity: "var(--app-split-divider-opacity, 1)" }}
                       />
-                      {/* 拖拽手柄指示器 */}
-                      <div className="relative z-10 flex flex-col gap-[3px] opacity-0 group-hover:opacity-100 transition-opacity">
-                        <div className="w-[3px] h-[3px] rounded-full bg-ink-ghost/60" />
-                        <div className="w-[3px] h-[3px] rounded-full bg-ink-ghost/60" />
-                        <div className="w-[3px] h-[3px] rounded-full bg-ink-ghost/60" />
-                      </div>
                     </div>
                   )}
 
@@ -3055,6 +3560,9 @@ export function MainWindow({
                 </>
               )}
             </div>
+
+              </>
+            )}
 
             <div className="flex items-center justify-between px-4 h-7 border-t border-paper-deep/20 bg-paper/30 shrink-0">
               <div className="flex items-center gap-3">
@@ -3270,6 +3778,14 @@ export function MainWindow({
               </button>
             </div>
           )}
+        </div>
+      )}
+      {pointerDrag && (
+        <div
+          className="fixed z-[9999] pointer-events-none px-2.5 py-1 rounded-lg bg-cloud/95 border border-bamboo/45 shadow-md text-[12px] font-display text-bamboo max-w-[200px] truncate"
+          style={{ left: pointerDrag.x + 12, top: pointerDrag.y + 12 }}
+        >
+          {pointerDrag.title}
         </div>
       )}
     </div>

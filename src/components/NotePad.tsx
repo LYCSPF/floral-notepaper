@@ -299,7 +299,7 @@ export function NotePad({
     });
     observer.observe(document.documentElement, {
       attributes: true,
-      attributeFilter: ["data-theme"],
+      attributeFilter: ["data-theme", "style"],
     });
     return () => observer.disconnect();
   }, [tileColorMode, tileColorRaw]);

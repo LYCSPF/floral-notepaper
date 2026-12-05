@@ -3,6 +3,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 export type ExtendedViewMode = "edit" | "split" | "compare" | "preview";
 export type MiddleSlotMode = "split" | "compare";
 
+type ButtonDict = Record<string, HTMLButtonElement | null>;
+
 interface ViewModeToggleProps {
   viewMode: ExtendedViewMode;
   middleMode: MiddleSlotMode;
@@ -24,12 +26,12 @@ export function ViewModeToggle({
   labels,
 }: ViewModeToggleProps) {
   const activeSlot = viewMode === "compare" || viewMode === "split" ? "middle" : viewMode;
-  const buttonsRef = useRef>(new Map());
+  const buttonsRef = useRef<ButtonDict>({});
   const [pos, setPos] = useState({ left: 0, top: 0, width: 0, height: 0 });
   const [animated, setAnimated] = useState(false);
 
   useLayoutEffect(() => {
-    const btn = buttonsRef.current.get(activeSlot);
+    const btn = buttonsRef.current[activeSlot];
     if (!btn) return;
     setPos({
       left: btn.offsetLeft,
@@ -63,8 +65,7 @@ export function ViewModeToggle({
       />
       <button
         ref={(el) => {
-          if (el) buttonsRef.current.set("edit", el);
-          else buttonsRef.current.delete("edit");
+          buttonsRef.current.edit = el;
         }}
         type="button"
         onClick={() => onChangeViewMode("edit")}
@@ -77,8 +78,7 @@ export function ViewModeToggle({
 
       <button
         ref={(el) => {
-          if (el) buttonsRef.current.set("middle", el);
-          else buttonsRef.current.delete("middle");
+          buttonsRef.current.middle = el;
         }}
         type="button"
         onClick={handleMiddleClick}
@@ -97,8 +97,7 @@ export function ViewModeToggle({
 
       <button
         ref={(el) => {
-          if (el) buttonsRef.current.set("preview", el);
-          else buttonsRef.current.delete("preview");
+          buttonsRef.current.preview = el;
         }}
         type="button"
         onClick={() => onChangeViewMode("preview")}
